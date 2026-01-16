@@ -115,7 +115,7 @@ WHERE id = $3
 
 LISTING_COMPLETE = """
 UPDATE listing_tasks
-SET status = 'completed',
+SET status = COALESCE($2, 'completed'),
     result = $2,
     worker_id = NULL,
     updated_at = NOW()
@@ -152,4 +152,47 @@ WHERE status = 'pending' AND retry_count < 3
 ACTION_LOG_INSERT = """
 INSERT INTO action_logs (level, message, worker_id, server_id, extra, created_at)
 VALUES ($1, $2, $3, $4, $5, $6)
+"""
+
+# === PHOTOS ===
+PHOTO_INSERT_BATCH = """
+INSERT INTO ebay_photos (item_id, photo_number, original_url, file_size, photo_data, created_at)
+SELECT item_id, photo_number, original_url, file_size, photo_data, NOW()
+FROM UNNEST(
+    $1::text[],
+    $2::int[],
+    $3::text[],
+    $4::int[],
+    $5::bytea[]
+) AS t(item_id, photo_number, original_url, file_size, photo_data)
+"""
+
+PHOTO_EXISTS_BY_ITEM = """
+SELECT 1
+FROM ebay_photos
+WHERE item_id = $1
+LIMIT 1
+"""
+
+# === LISTING TASKS (CREATE) ===
+LISTING_INSERT = """
+WITH incoming AS (
+    SELECT DISTINCT UNNEST($1::text[]) AS item_id
+),
+filtered AS (
+    SELECT i.item_id
+    FROM incoming i
+    LEFT JOIN listing_tasks lt
+        ON lt.item_id = i.item_id
+       AND lt.status IN ('pending', 'in_progress')
+    LEFT JOIN ebay_photos ep
+        ON ep.item_id = i.item_id
+    WHERE lt.item_id IS NULL
+      AND ep.item_id IS NULL
+)
+INSERT INTO listing_tasks (item_id, status, retry_count, created_at, updated_at)
+SELECT item_id, 'pending', 0, NOW(), NOW()
+FROM filtered
+ON CONFLICT DO NOTHING
+RETURNING item_id
 """

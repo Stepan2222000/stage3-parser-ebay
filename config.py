@@ -44,6 +44,15 @@ class Config:
     # === Graceful shutdown ===
     shutdown_timeout: int = 30
 
+    # === Photo download ===
+    parallel_downloads: int = 5
+    max_retries: int = 3
+    initial_delay: float = 1.0
+    max_delay: float = 10.0
+    multiplier: float = 2.0
+    photo_limit: int = 12
+    photo_ttl: int = 30  # days
+
     # === Браузер ===
     headless_mode: str = "virtual"  # "virtual" (боевой) | "false" (дебаг) | "true" (обычный headless)
     browser_humanize: bool = True
@@ -81,6 +90,13 @@ class Config:
             # BATCH_ID: используем из окружения или генерируем новый
             batch_id=os.getenv("BATCH_ID") or f"batch_{datetime.now().strftime('%Y%m%d_%H%M%S')}",
             shutdown_timeout=int(os.getenv("SHUTDOWN_TIMEOUT", "30")),
+            parallel_downloads=int(os.getenv("PARALLEL_DOWNLOADS", "5")),
+            max_retries=int(os.getenv("MAX_RETRIES", "3")),
+            initial_delay=float(os.getenv("INITIAL_DELAY", "1")),
+            max_delay=float(os.getenv("MAX_DELAY", "10")),
+            multiplier=float(os.getenv("MULTIPLIER", "2")),
+            photo_limit=int(os.getenv("PHOTO_LIMIT", "12")),
+            photo_ttl=int(os.getenv("PHOTO_TTL", "30")),
             headless_mode=os.getenv("HEADLESS_MODE", "virtual"),
             browser_humanize=os.getenv("BROWSER_HUMANIZE", "true").lower() == "true",
             browser_geoip=os.getenv("BROWSER_GEOIP", "true").lower() == "true",

@@ -67,6 +67,23 @@ class CloudflareHandler:
         '.gh-logo',
     ]
 
+    ITEM_DELETED_TITLE_PATTERNS = [
+        "this listing was ended",
+        "this listing has ended",
+        "this item is no longer available",
+        "this listing is no longer available",
+    ]
+
+    ITEM_DELETED_TEXT_PATTERNS = [
+        "this listing was ended",
+        "this listing has ended",
+        "this item is no longer available",
+        "this listing is no longer available",
+        "this listing was removed",
+        "this item has been removed",
+        "we're sorry, this item is no longer available",
+    ]
+
     def __init__(self, worker_id: str):
         self.worker_id = worker_id
 
@@ -128,6 +145,25 @@ class CloudflareHandler:
             # Проверка URL на ошибку
             url = page.url.lower()
             if '/error' in url or '/404' in url:
+                return True
+
+            return False
+        except Exception:
+            return False
+
+    async def is_item_deleted_page(self, page: Page) -> bool:
+        """
+        Проверить, является ли страница удаленным/закрытым товаром.
+        """
+        try:
+            title = await page.title()
+            title_lower = title.lower()
+            if any(pattern in title_lower for pattern in self.ITEM_DELETED_TITLE_PATTERNS):
+                return True
+
+            body_text = await page.inner_text("body")
+            body_lower = body_text.lower()
+            if any(pattern in body_lower for pattern in self.ITEM_DELETED_TEXT_PATTERNS):
                 return True
 
             return False

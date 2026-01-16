@@ -2,7 +2,7 @@
 Менеджер задач для распределенной системы (только listing).
 Обеспечивает эксклюзивный доступ к задачам через SELECT FOR UPDATE SKIP LOCKED.
 """
-from typing import Optional, Tuple
+from typing import Optional, Tuple, List
 
 from ..database.connection import Database
 from ..database import queries as db_queries
@@ -70,7 +70,7 @@ class TaskManager:
 
         Args:
             task_id: ID задачи
-            result: Результат обработки ('completed', 'not_found', 'failed')
+            result: Результат обработки ('completed', 'no_images', 'not_found', 'item_deleted', 'failed')
         """
         await Database.execute(db_queries.LISTING_COMPLETE, task_id, result)
 
@@ -124,3 +124,23 @@ class TaskManager:
             logger.info(f"Очищено зависших задач: listings={listings_count}")
 
         return {"listings": listings_count}
+
+    async def create_listing_tasks(self, item_ids: List[str]) -> List[str]:
+        """
+        Создать задачи по списку item_id, пропуская item_id с активными задачами
+        (pending/in_progress) или уже сохраненными фото.
+
+        Returns:
+            Список item_id, для которых задачи были созданы.
+        """
+        if not item_ids:
+            return []
+
+        unique_ids = list(dict.fromkeys(item_ids))
+        rows = await Database.fetch(db_queries.LISTING_INSERT, unique_ids)
+        created = [row["item_id"] for row in rows] if rows else []
+
+        logger.info(
+            f"[{self.worker_id}] Созданы задачи: {len(created)}/{len(unique_ids)}"
+        )
+        return created

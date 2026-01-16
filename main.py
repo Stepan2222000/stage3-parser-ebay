@@ -4,8 +4,11 @@
 """
 import asyncio
 import logging
+import re
 import signal
 from typing import List, Optional
+
+import aiohttp
 
 from .config import config
 from .database.connection import Database
@@ -25,8 +28,18 @@ from .utils.logging import (
     log_event,
 )
 from . import database as database_module
+from .database import queries as db_queries
 
 logger = get_logger(__name__)
+
+THUMBNAIL_SELECTORS = [
+    ".ux-image-grid-container img",
+    ".filmstrip img",
+    "button.ux-image-grid-item img",
+    '[class*="image-grid"] img',
+]
+SIZE_PATTERN = re.compile(r"s-l\d+")
+TARGET_SIZE = "s-l1600"
 
 
 class Application:
@@ -249,6 +262,152 @@ class Application:
             await proxy_manager.release_proxy()
             logger.info(f"[{worker_id}] Воркер остановлен")
 
+    async def _parse_gallery(self, page) -> List[str]:
+        """
+        Извлечь URL изображений из галереи eBay.
+        """
+        image_elements = []
+        used_selector = None
+        for selector in THUMBNAIL_SELECTORS:
+            image_elements = await page.query_selector_all(selector)
+            if image_elements:
+                used_selector = selector
+                break
+
+        if not image_elements:
+            log_event(logger, logging.INFO, "gallery_empty", "Галерея не найдена")
+            return []
+
+        urls: List[str] = []
+        for img in image_elements:
+            alt = (await img.get_attribute("alt")) or ""
+            src = (await img.get_attribute("src")) or ""
+
+            alt_lower = alt.lower()
+            if "picture" not in alt_lower or "video" in alt_lower:
+                continue
+            if not src:
+                continue
+
+            full_url = SIZE_PATTERN.sub(TARGET_SIZE, src)
+            urls.append(full_url)
+
+            if len(urls) >= config.photo_limit:
+                break
+
+        log_event(
+            logger,
+            logging.INFO,
+            "gallery_parsed",
+            f"Найдено фото: {len(urls)}",
+            selector=used_selector,
+            total=len(urls),
+        )
+        return urls
+
+    async def _download_images(self, urls: List[str]) -> List[dict]:
+        """
+        Скачать изображения по URL с параллельной загрузкой и retry.
+        """
+        if not urls:
+            return []
+
+        parallel = max(1, config.parallel_downloads)
+        semaphore = asyncio.Semaphore(parallel)
+        timeout = aiohttp.ClientTimeout(total=30)
+
+        async def fetch(url: str, session: aiohttp.ClientSession) -> Optional[bytes]:
+            async with session.get(url, timeout=timeout) as resp:
+                if resp.status == 200:
+                    data = await resp.read()
+                    return data if data else None
+            return None
+
+        async def download_one(url: str) -> Optional[dict]:
+            attempt = 0
+            delay = config.initial_delay
+            last_error: Optional[str] = None
+
+            while attempt <= config.max_retries:
+                try:
+                    async with semaphore:
+                        data = await fetch(url, session)
+                    if data:
+                        return {"url": url, "data": data, "file_size": len(data)}
+
+                    if url.endswith(".webp"):
+                        alt_url = f"{url[:-5]}.jpg"
+                        async with semaphore:
+                            data = await fetch(alt_url, session)
+                        if data:
+                            return {"url": url, "data": data, "file_size": len(data)}
+                except Exception as e:
+                    last_error = str(e)
+
+                attempt += 1
+                if attempt > config.max_retries:
+                    break
+
+                await asyncio.sleep(delay)
+                delay = min(config.max_delay, delay * config.multiplier)
+
+            log_event(
+                logger,
+                logging.WARNING,
+                "photo_download_failed",
+                f"Не удалось скачать: {url}",
+                error=last_error,
+            )
+            return None
+
+        async with aiohttp.ClientSession() as session:
+            tasks = [download_one(url) for url in urls]
+            results = await asyncio.gather(*tasks)
+
+        downloaded = [r for r in results if r]
+        log_event(
+            logger,
+            logging.INFO,
+            "photos_downloaded",
+            f"Скачано фото: {len(downloaded)}/{len(urls)}",
+            success=len(downloaded),
+            total=len(urls),
+        )
+        return downloaded
+
+    async def _save_photos(self, item_id: str, photos: List[dict]) -> bool:
+        """
+        Сохранить фото в БД одним batch INSERT.
+        """
+        if not photos:
+            return False
+
+        item_ids = [item_id] * len(photos)
+        photo_numbers = list(range(1, len(photos) + 1))
+        original_urls = [p["url"] for p in photos]
+        file_sizes = [p["file_size"] for p in photos]
+        photo_data = [p["data"] for p in photos]
+
+        try:
+            await Database.execute(
+                db_queries.PHOTO_INSERT_BATCH,
+                item_ids,
+                photo_numbers,
+                original_urls,
+                file_sizes,
+                photo_data,
+            )
+            return True
+        except Exception as e:
+            log_event(
+                logger,
+                logging.ERROR,
+                "photo_save_failed",
+                "Ошибка сохранения фото в БД",
+                error=str(e),
+            )
+            return False
+
     async def _process_listing(
         self,
         task: dict,
@@ -258,36 +417,119 @@ class Application:
         cf_handler: CloudflareHandler
     ):
         """
-        Минимальная обработка листинга.
-        Загружает страницу и фиксирует статус без парсинга данных.
+        Полный pipeline обработки листинга: навигация -> проверка страницы ->
+        парсинг галереи -> загрузка фото -> сохранение -> завершение задачи.
         """
         item_id = task["item_id"]
 
         set_task_context(item_id=item_id, component="listing")
         log_event(logger, logging.INFO, "listing_start", f"Парсинг объявления: {item_id}")
 
-        url = f"https://www.ebay.com/itm/{item_id}"
-        _, nav_timings = await cf_handler.handle_navigation(
-            browser_manager.page,
-            url,
-            proxy_manager
-        )
+        try:
+            url = f"https://www.ebay.com/itm/{item_id}"
+            _, nav_timings = await cf_handler.handle_navigation(
+                browser_manager.page,
+                url,
+                proxy_manager
+            )
 
-        is_error = await cf_handler.is_error_page(browser_manager.page)
-        result = "not_found" if is_error else "completed"
+            page = browser_manager.page
+            if not page:
+                raise RuntimeError("Browser page is not initialized")
 
-        await task_manager.complete_listing_task(task["id"], result=result)
+            if await cf_handler.is_error_page(page):
+                result = "not_found"
+                await task_manager.complete_listing_task(task["id"], result=result)
+                log_event(
+                    logger,
+                    logging.INFO,
+                    "listing_done",
+                    f"Завершено: {item_id}",
+                    result=result,
+                    nav_timings=nav_timings,
+                )
+                return
 
-        log_event(
-            logger,
-            logging.INFO,
-            "listing_done",
-            f"Завершено: {item_id}",
-            result=result,
-            nav_timings=nav_timings,
-        )
+            if await cf_handler.is_item_deleted_page(page):
+                result = "item_deleted"
+                await task_manager.complete_listing_task(task["id"], result=result)
+                log_event(
+                    logger,
+                    logging.INFO,
+                    "listing_done",
+                    f"Завершено: {item_id}",
+                    result=result,
+                    nav_timings=nav_timings,
+                )
+                return
 
-        clear_task_context()
+            current_url = page.url or ""
+            if item_id not in current_url and "/itm/" not in current_url:
+                log_event(
+                    logger,
+                    logging.WARNING,
+                    "listing_unknown_page",
+                    "Неожиданный тип страницы, возвращаем задачу",
+                    current_url=current_url,
+                )
+                await task_manager.return_current_task()
+                return
+
+            try:
+                image_urls = await self._parse_gallery(page)
+            except Exception as e:
+                log_event(
+                    logger,
+                    logging.ERROR,
+                    "gallery_parse_failed",
+                    "Ошибка парсинга галереи",
+                    error=str(e),
+                )
+                await task_manager.return_current_task()
+                return
+
+            if not image_urls:
+                result = "no_images"
+                await task_manager.complete_listing_task(task["id"], result=result)
+                log_event(
+                    logger,
+                    logging.INFO,
+                    "listing_done",
+                    f"Завершено: {item_id}",
+                    result=result,
+                    nav_timings=nav_timings,
+                )
+                return
+
+            photos = await self._download_images(image_urls)
+            if not photos:
+                log_event(
+                    logger,
+                    logging.WARNING,
+                    "photo_download_none",
+                    "Не удалось скачать ни одного фото",
+                    total_urls=len(image_urls),
+                )
+                await task_manager.return_current_task()
+                return
+
+            if not await self._save_photos(item_id, photos):
+                await task_manager.return_current_task()
+                return
+
+            result = "completed"
+            await task_manager.complete_listing_task(task["id"], result=result)
+            log_event(
+                logger,
+                logging.INFO,
+                "listing_done",
+                f"Завершено: {item_id}",
+                result=result,
+                nav_timings=nav_timings,
+                photos_saved=len(photos),
+            )
+        finally:
+            clear_task_context()
 
 
 def main():

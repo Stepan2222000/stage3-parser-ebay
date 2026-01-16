@@ -31,12 +31,12 @@ class BrowserManager:
         """Браузер открыт."""
         return self._browser is not None and self._page is not None
 
-    async def create(self, proxy: ProxyInfo) -> Page:
+    async def create(self, proxy: Optional[ProxyInfo]) -> Page:
         """
         Создать браузер с прокси.
 
         Args:
-            proxy: ProxyInfo с данными прокси
+            proxy: ProxyInfo с данными прокси или None для прямого подключения
 
         Returns:
             Page объект Playwright
@@ -49,29 +49,33 @@ class BrowserManager:
         headless = self._get_headless_mode()
 
         # Параметры прокси для Camoufox
-        proxy_dict = proxy.to_playwright_format()
+        proxy_dict = proxy.to_playwright_format() if proxy else None
 
+        proxy_label = f"{proxy.host}:{proxy.port}" if proxy else "direct"
         logger.info(
             f"[{self.worker_id}] Создание браузера: "
-            f"headless={headless}, proxy={proxy.host}:{proxy.port}"
+            f"headless={headless}, proxy={proxy_label}"
         )
 
         # Определяем geoip - передаём IP прокси для определения локации
-        geoip_value = proxy.host if config.browser_geoip else False
+        geoip_value = proxy.host if proxy and config.browser_geoip else False
 
         # Создаём контекст Camoufox
         # window=(1280, 720) - фиксированный размер окна для отладки
-        self._browser = await AsyncCamoufox(
-            headless=headless,
-            proxy=proxy_dict,
-            geoip=geoip_value,  # IP прокси для определения локации
-            humanize=config.browser_humanize,  # True - имитация мыши
-            os=config.browser_os,  # "windows"
-            window=(1280, 800),  # Нормальный размер окна
+        camoufox_kwargs = {
+            "headless": headless,
+            "geoip": geoip_value,  # IP прокси для определения локации
+            "humanize": config.browser_humanize,  # True - имитация мыши
+            "os": config.browser_os,  # "windows"
+            "window": (1280, 800),  # Нормальный размер окна
             # === ОПТИМИЗАЦИЯ: Кэширование и блокировка ===
-            enable_cache=True,  # Кэширование JS/CSS между запросами
-            block_images=False,  # Изображения НЕ блокируем (нужны для галереи)
-        ).__aenter__()
+            "enable_cache": True,  # Кэширование JS/CSS между запросами
+            "block_images": False,  # Изображения НЕ блокируем (нужны для галереи)
+        }
+        if proxy_dict:
+            camoufox_kwargs["proxy"] = proxy_dict
+
+        self._browser = await AsyncCamoufox(**camoufox_kwargs).__aenter__()
 
         # Создаём страницу
         self._page = await self._browser.new_page()
