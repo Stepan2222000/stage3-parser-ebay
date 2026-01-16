@@ -1,0 +1,155 @@
+"""
+SQL queries for photo_eb.
+Isolates DB access for easier replacement.
+"""
+
+# === PROXIES ===
+PROXY_SELECT_AVAILABLE = """
+SELECT id, proxy_string, cloudflare_fail_count
+FROM proxies
+WHERE is_active = FALSE
+  AND (is_frozen = FALSE OR frozen_until < NOW())
+ORDER BY last_used ASC NULLS FIRST, cloudflare_fail_count ASC
+LIMIT 1
+FOR UPDATE SKIP LOCKED
+"""
+
+PROXY_MARK_ACTIVE = """
+UPDATE proxies
+SET is_active = TRUE,
+    worker_id = $1,
+    server_id = $2,
+    last_used = NOW(),
+    is_frozen = FALSE,
+    frozen_until = NULL
+WHERE id = $3
+"""
+
+PROXY_RELEASE = """
+UPDATE proxies
+SET is_active = FALSE,
+    worker_id = NULL,
+    server_id = NULL
+WHERE id = $1
+"""
+
+PROXY_FREEZE = """
+UPDATE proxies
+SET is_frozen = TRUE,
+    frozen_until = $1,
+    is_active = FALSE,
+    worker_id = NULL,
+    server_id = NULL,
+    cloudflare_fail_count = 0
+WHERE id = $2
+"""
+
+PROXY_INCREMENT_CF_FAIL = """
+UPDATE proxies
+SET cloudflare_fail_count = cloudflare_fail_count + 1
+WHERE id = $1
+RETURNING cloudflare_fail_count
+"""
+
+PROXY_RESET_CF_FAIL = """
+UPDATE proxies
+SET cloudflare_fail_count = 0
+WHERE id = $1
+"""
+
+PROXY_STATS = """
+SELECT
+    COUNT(*) as total,
+    COUNT(*) FILTER (WHERE is_active = TRUE) as active,
+    COUNT(*) FILTER (WHERE is_frozen = TRUE AND frozen_until > NOW()) as frozen,
+    COUNT(*) FILTER (
+        WHERE is_active = FALSE
+        AND (is_frozen = FALSE OR frozen_until < NOW())
+    ) as available
+FROM proxies
+"""
+
+PROXY_CLEANUP_BY_SERVER = """
+UPDATE proxies
+SET is_active = FALSE,
+    worker_id = NULL,
+    server_id = NULL
+WHERE is_active = TRUE
+  AND server_id = $1
+"""
+
+PROXY_CLEANUP_OLD = """
+UPDATE proxies
+SET is_active = FALSE,
+    worker_id = NULL,
+    server_id = NULL
+WHERE is_active = TRUE
+  AND last_used < NOW() - INTERVAL '5 minutes'
+"""
+
+PROXY_SELECT_ALL = """
+SELECT id, proxy_string, is_active, is_frozen, frozen_until,
+       cloudflare_fail_count, worker_id, server_id, last_used
+FROM proxies
+ORDER BY id
+"""
+
+# === LISTING TASKS ===
+LISTING_ACQUIRE = """
+SELECT id, item_id, retry_count
+FROM listing_tasks
+WHERE status = 'pending' AND retry_count < 3
+ORDER BY created_at ASC
+LIMIT 1
+FOR UPDATE SKIP LOCKED
+"""
+
+LISTING_MARK_IN_PROGRESS = """
+UPDATE listing_tasks
+SET status = 'in_progress',
+    worker_id = $1,
+    server_id = $2,
+    updated_at = NOW()
+WHERE id = $3
+"""
+
+LISTING_COMPLETE = """
+UPDATE listing_tasks
+SET status = 'completed',
+    result = $2,
+    worker_id = NULL,
+    updated_at = NOW()
+WHERE id = $1
+"""
+
+LISTING_RETURN = """
+UPDATE listing_tasks
+SET status = CASE
+        WHEN retry_count + 1 >= 3 THEN 'failed'
+        ELSE 'pending'
+    END,
+    worker_id = NULL,
+    retry_count = retry_count + 1,
+    updated_at = NOW()
+WHERE id = $1
+"""
+
+LISTING_CLEANUP_STALE = """
+UPDATE listing_tasks
+SET status = 'pending',
+    worker_id = NULL
+WHERE status = 'in_progress'
+  AND updated_at < NOW() - INTERVAL '5 minutes'
+"""
+
+LISTING_PENDING_COUNT = """
+SELECT COUNT(*)
+FROM listing_tasks
+WHERE status = 'pending' AND retry_count < 3
+"""
+
+# === LOGGING ===
+ACTION_LOG_INSERT = """
+INSERT INTO action_logs (level, message, worker_id, server_id, extra, created_at)
+VALUES ($1, $2, $3, $4, $5, $6)
+"""
