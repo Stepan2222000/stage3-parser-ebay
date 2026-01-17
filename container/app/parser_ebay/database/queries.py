@@ -174,6 +174,50 @@ WHERE item_id = $1
 LIMIT 1
 """
 
+PHOTO_EXISTS_BATCH = """
+SELECT DISTINCT item_id
+FROM ebay_photos
+WHERE item_id = ANY($1::text[])
+"""
+
+TASK_STATUS_BATCH = """
+SELECT DISTINCT ON (item_id)
+    item_id,
+    status,
+    result,
+    updated_at
+FROM listing_tasks
+WHERE item_id = ANY($1::text[])
+ORDER BY item_id, created_at DESC
+"""
+
+TASK_RESULTS_SUMMARY = """
+WITH latest AS (
+    SELECT DISTINCT ON (item_id)
+        item_id,
+        status,
+        result
+    FROM listing_tasks
+    WHERE item_id = ANY($1::text[])
+    ORDER BY item_id, created_at DESC
+)
+SELECT
+    COALESCE(result, status) AS final_result,
+    COUNT(*) AS count
+FROM latest
+WHERE status NOT IN ('pending', 'in_progress')
+GROUP BY COALESCE(result, status)
+"""
+
+WORKER_START_COUNT = """
+SELECT server_id, COUNT(DISTINCT worker_id) AS workers
+FROM action_logs
+WHERE server_id = ANY($1::text[])
+  AND created_at >= $2
+  AND message ILIKE '%Воркер запущен%'
+GROUP BY server_id
+"""
+
 # === LISTING TASKS (CREATE) ===
 LISTING_INSERT = """
 WITH incoming AS (

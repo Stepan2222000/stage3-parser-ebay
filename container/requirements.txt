@@ -1,0 +1,14 @@
+# Container dependencies for eBay Photo Parser
+
+# Database
+asyncpg
+
+# HTTP client
+aiohttp
+
+# Browser automation
+playwright
+camoufox[geoip]
+
+# Environment config
+python-dotenv

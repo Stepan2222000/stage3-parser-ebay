@@ -33,6 +33,8 @@ class Config:
 
     # === Парсинг ===
     page_timeout: int = 60
+    poll_interval: int = 5
+    progress_timeout: int = 600
 
     # === Задержки (мин, макс секунд) ===
     delay_between_requests: Tuple[int, int] = (0, 0)
@@ -85,6 +87,8 @@ class Config:
             cloudflare_max_retries=int(os.getenv("CLOUDFLARE_MAX_RETRIES", "10")),
             cloudflare_wait_seconds=int(os.getenv("CLOUDFLARE_WAIT_SECONDS", "30")),
             page_timeout=int(os.getenv("PAGE_TIMEOUT", "60")),
+            poll_interval=int(os.getenv("POLL_INTERVAL", "5")),
+            progress_timeout=int(os.getenv("PROGRESS_TIMEOUT", "600")),
             delay_between_requests=parse_delay("DELAY_BETWEEN_REQUESTS", (0, 0)),
             server_id=os.getenv("SERVER_ID", "server-1"),
             # BATCH_ID: используем из окружения или генерируем новый

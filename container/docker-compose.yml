@@ -1,0 +1,12 @@
+services:
+  ebay-photo-parser:
+    build: .
+    container_name: ebay-photo-parser
+    env_file:
+      - .env
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "100m"
+        max-file: "3"
