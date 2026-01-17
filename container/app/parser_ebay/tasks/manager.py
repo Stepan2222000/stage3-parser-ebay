@@ -58,9 +58,7 @@ class TaskManager:
             task = dict(row)
             self._current_task = task
 
-            logger.info(
-                f"[{self.worker_id}] Взята задача объявления: item_id={task['item_id']}"
-            )
+            logger.info(f"Получена задача: {task['item_id']}")
 
             return task
 
@@ -75,14 +73,12 @@ class TaskManager:
         await Database.execute(db_queries.LISTING_COMPLETE, task_id, result)
 
         self._current_task = None
-        logger.info(
-            f"[{self.worker_id}] Задача объявления {task_id} завершена (result={result})"
-        )
+        logger.info(f"Задача завершена: {task_id} (результат: {result})")
 
     async def return_current_task(self):
         """
         Вернуть текущую задачу в очередь (при ошибке/shutdown).
-        Увеличивает retry_count, после 3 попыток ставит failed.
+        Увеличивает retry_count, после 6 попыток ставит failed.
         """
         if not self._current_task:
             return
@@ -93,14 +89,10 @@ class TaskManager:
         await Database.execute(db_queries.LISTING_RETURN, task_id)
 
         new_retry = current_retry + 1
-        if new_retry >= 3:
-            logger.warning(
-                f"[{self.worker_id}] Задача объявления {task_id} помечена как failed (retry={new_retry})"
-            )
+        if new_retry >= 6:
+            logger.warning(f"Задача помечена как failed: {task_id} (попыток: {new_retry})")
         else:
-            logger.info(
-                f"[{self.worker_id}] Задача объявления {task_id} возвращена в очередь (retry={new_retry})"
-            )
+            logger.info(f"Задача возвращена в очередь: {task_id} (попытка: {new_retry})")
 
         self._current_task = None
 

@@ -98,7 +98,7 @@ ORDER BY id
 LISTING_ACQUIRE = """
 SELECT id, item_id, retry_count
 FROM listing_tasks
-WHERE status = 'pending' AND retry_count < 3
+WHERE status = 'pending' AND retry_count < 6
 ORDER BY created_at ASC
 LIMIT 1
 FOR UPDATE SKIP LOCKED
@@ -125,7 +125,7 @@ WHERE id = $1
 LISTING_RETURN = """
 UPDATE listing_tasks
 SET status = CASE
-        WHEN retry_count + 1 >= 3 THEN 'failed'
+        WHEN retry_count + 1 >= 6 THEN 'failed'
         ELSE 'pending'
     END,
     worker_id = NULL,
@@ -145,7 +145,7 @@ WHERE status = 'in_progress'
 LISTING_PENDING_COUNT = """
 SELECT COUNT(*)
 FROM listing_tasks
-WHERE status = 'pending' AND retry_count < 3
+WHERE status = 'pending' AND retry_count < 6
 """
 
 # === LOGGING ===

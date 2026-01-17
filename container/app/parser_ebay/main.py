@@ -53,21 +53,21 @@ class Application:
 
     async def startup(self):
         """Инициализация приложения."""
-        logger.info(f"Запуск photo_eb на сервере {config.server_id}")
-        logger.info(f"Воркеров: {config.workers_count}")
+        logger.info(f"Инициализация воркеров: сервер={config.server_id}, воркеров={config.workers_count}")
 
         if not await Database.is_connected():
             raise RuntimeError("Не удалось подключиться к базе данных")
 
+        logger.info("Подключение к базе данных установлено")
         await start_db_logging(database_module)
 
-        # Очистка зависших прокси и задач
+        logger.info("Очистка зависших ресурсов")
         await ProxyManager.cleanup_stale_locks(config.server_id)
         await TaskManager.cleanup_stale_tasks()
 
         proxy_stats = await ProxyManager.get_stats()
         logger.info(
-            f"Прокси: всего={proxy_stats['total']}, "
+            f"Статистика прокси: всего={proxy_stats['total']}, "
             f"доступно={proxy_stats['available']}, "
             f"активно={proxy_stats['active']}, "
             f"заморожено={proxy_stats['frozen']}"
@@ -187,7 +187,7 @@ class Application:
         set_worker_context(worker_id, config.server_id)
         set_batch_context(config.batch_id)
 
-        logger.info(f"[{worker_id}] Воркер запущен")
+        logger.info(f"Воркер запущен: {worker_id}")
         self.active_workers_count += 1
 
         proxy_manager = ProxyManager(worker_id, config.server_id)
@@ -201,7 +201,6 @@ class Application:
                     if not proxy_manager.has_proxy:
                         proxy = await proxy_manager.acquire_proxy()
                         if not proxy:
-                            logger.debug(f"[{worker_id}] Нет доступных прокси, ждём...")
                             await asyncio.sleep(5)
                             continue
                         await browser_manager.create(proxy)
@@ -260,7 +259,7 @@ class Application:
             self.active_workers_count -= 1
             await browser_manager.close()
             await proxy_manager.release_proxy()
-            logger.info(f"[{worker_id}] Воркер остановлен")
+            logger.info(f"Воркер остановлен: {worker_id}")
 
     async def _parse_gallery(self, page) -> List[str]:
         """
@@ -275,7 +274,7 @@ class Application:
                 break
 
         if not image_elements:
-            log_event(logger, logging.INFO, "gallery_empty", "Галерея не найдена")
+            logger.info("Галерея не найдена")
             return []
 
         urls: List[str] = []
@@ -295,14 +294,7 @@ class Application:
             if len(urls) >= config.photo_limit:
                 break
 
-        log_event(
-            logger,
-            logging.INFO,
-            "gallery_parsed",
-            f"Найдено фото: {len(urls)}",
-            selector=used_selector,
-            total=len(urls),
-        )
+        logger.info(f"Найдено изображений: {len(urls)}")
         return urls
 
     async def _download_images(self, urls: List[str]) -> List[dict]:
@@ -351,13 +343,7 @@ class Application:
                 await asyncio.sleep(delay)
                 delay = min(config.max_delay, delay * config.multiplier)
 
-            log_event(
-                logger,
-                logging.WARNING,
-                "photo_download_failed",
-                f"Не удалось скачать: {url}",
-                error=last_error,
-            )
+            logger.warning(f"Не удалось скачать изображение: {url}")
             return None
 
         async with aiohttp.ClientSession() as session:
@@ -365,14 +351,7 @@ class Application:
             results = await asyncio.gather(*tasks)
 
         downloaded = [r for r in results if r]
-        log_event(
-            logger,
-            logging.INFO,
-            "photos_downloaded",
-            f"Скачано фото: {len(downloaded)}/{len(urls)}",
-            success=len(downloaded),
-            total=len(urls),
-        )
+        logger.info(f"Скачано изображений: {len(downloaded)}/{len(urls)}")
         return downloaded
 
     async def _save_photos(self, item_id: str, photos: List[dict]) -> bool:
@@ -397,15 +376,10 @@ class Application:
                 file_sizes,
                 photo_data,
             )
+            logger.info(f"Фото сохранены в БД: {len(photos)}")
             return True
         except Exception as e:
-            log_event(
-                logger,
-                logging.ERROR,
-                "photo_save_failed",
-                "Ошибка сохранения фото в БД",
-                error=str(e),
-            )
+            logger.error(f"Ошибка сохранения фото в БД: {e}")
             return False
 
     async def _process_listing(
@@ -423,9 +397,10 @@ class Application:
         item_id = task["item_id"]
 
         set_task_context(item_id=item_id, component="listing")
-        log_event(logger, logging.INFO, "listing_start", f"Парсинг объявления: {item_id}")
+        logger.info(f"Обработка объявления: {item_id}")
 
         try:
+            logger.info(f"Навигация к странице: {item_id}")
             url = f"https://www.ebay.com/itm/{item_id}"
             _, nav_timings = await cf_handler.handle_navigation(
                 browser_manager.page,
@@ -440,94 +415,50 @@ class Application:
             if await cf_handler.is_error_page(page):
                 result = "not_found"
                 await task_manager.complete_listing_task(task["id"], result=result)
-                log_event(
-                    logger,
-                    logging.INFO,
-                    "listing_done",
-                    f"Завершено: {item_id}",
-                    result=result,
-                    nav_timings=nav_timings,
-                )
+                logger.info(f"Объявление не найдено: {item_id}")
                 return
 
             if await cf_handler.is_item_deleted_page(page):
                 result = "item_deleted"
                 await task_manager.complete_listing_task(task["id"], result=result)
-                log_event(
-                    logger,
-                    logging.INFO,
-                    "listing_done",
-                    f"Завершено: {item_id}",
-                    result=result,
-                    nav_timings=nav_timings,
-                )
+                logger.info(f"Объявление удалено: {item_id}")
                 return
 
             current_url = page.url or ""
             if item_id not in current_url and "/itm/" not in current_url:
-                log_event(
-                    logger,
-                    logging.WARNING,
-                    "listing_unknown_page",
-                    "Неожиданный тип страницы, возвращаем задачу",
-                    current_url=current_url,
-                )
+                logger.warning(f"Неожиданный тип страницы, возврат задачи: {item_id}")
                 await task_manager.return_current_task()
                 return
 
+            logger.info(f"Парсинг галереи: {item_id}")
             try:
                 image_urls = await self._parse_gallery(page)
             except Exception as e:
-                log_event(
-                    logger,
-                    logging.ERROR,
-                    "gallery_parse_failed",
-                    "Ошибка парсинга галереи",
-                    error=str(e),
-                )
+                logger.error(f"Ошибка парсинга галереи: {item_id}, {e}")
                 await task_manager.return_current_task()
                 return
 
             if not image_urls:
                 result = "no_images"
                 await task_manager.complete_listing_task(task["id"], result=result)
-                log_event(
-                    logger,
-                    logging.INFO,
-                    "listing_done",
-                    f"Завершено: {item_id}",
-                    result=result,
-                    nav_timings=nav_timings,
-                )
+                logger.info(f"Нет изображений: {item_id}")
                 return
 
+            logger.info(f"Загрузка фото: {item_id} ({len(image_urls)} изображений)")
             photos = await self._download_images(image_urls)
             if not photos:
-                log_event(
-                    logger,
-                    logging.WARNING,
-                    "photo_download_none",
-                    "Не удалось скачать ни одного фото",
-                    total_urls=len(image_urls),
-                )
+                logger.warning(f"Не удалось скачать фото: {item_id}")
                 await task_manager.return_current_task()
                 return
 
+            logger.info(f"Сохранение фото: {item_id} ({len(photos)} фото)")
             if not await self._save_photos(item_id, photos):
                 await task_manager.return_current_task()
                 return
 
             result = "completed"
             await task_manager.complete_listing_task(task["id"], result=result)
-            log_event(
-                logger,
-                logging.INFO,
-                "listing_done",
-                f"Завершено: {item_id}",
-                result=result,
-                nav_timings=nav_timings,
-                photos_saved=len(photos),
-            )
+            logger.info(f"Завершено: {item_id} ({len(photos)} фото сохранено)")
         finally:
             clear_task_context()
 

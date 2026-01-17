@@ -180,35 +180,34 @@ class Deployer:
 
     async def deploy_to_servers(self) -> list[DeployResult]:
         check_sshpass()
-        logger.info(f"Starting parallel deploy: servers_count={len(self.servers)}")
+        logger.info(f"Развертывание на серверах: {len(self.servers)} серверов")
 
         tasks = [self._deploy_single(server) for server in self.servers]
         results = await asyncio.gather(*tasks, return_exceptions=False)
 
         success_count = sum(1 for r in results if r.success)
         logger.info(
-            f"Deploy completed: total={len(results)}, "
-            f"success={success_count}, failed={len(results) - success_count}"
+            f"Развертывание завершено: всего={len(results)}, "
+            f"успешно={success_count}, ошибок={len(results) - success_count}"
         )
         return results
 
     async def _deploy_single(self, server: ServerConfig) -> DeployResult:
         prefix = f"[{server.host}]"
-        logger.info(f"{prefix} Starting deploy (workers={server.workers_count})")
+        logger.info(f"{prefix} Копирование файлов")
         try:
-            self._log(f"Deploy → {server.host}: rsync...")
             await self._copy_container(server)
-            logger.info(f"{prefix} Files copied via rsync")
+            logger.info(f"{prefix} Файлы скопированы")
 
+            logger.info(f"{prefix} Генерация конфигурации")
             await self._generate_env(server)
-            logger.info(f"{prefix} Environment file generated")
 
-            self._log(f"Deploy → {server.host}: docker build...")
+            logger.info(f"{prefix} Сборка Docker образа")
             await self._docker_compose_build(server)
-            logger.info(f"{prefix} Docker image built")
 
+            logger.info(f"{prefix} Запуск контейнеров")
             await self._docker_compose_up(server)
-            self._log(f"Deploy → {server.host}: started ({server.workers_count} workers)")
+            logger.info(f"{prefix} Воркеры запущены ({server.workers_count})")
 
             return DeployResult(
                 server=server.host,
@@ -216,8 +215,7 @@ class Deployer:
                 workers=server.workers_count,
             )
         except Exception as e:
-            self._log(f"Deploy → {server.host}: FAILED - {e}", "ERROR")
-            logger.error(f"{prefix} Deploy failed: error={e}")
+            logger.error(f"{prefix} Ошибка развертывания: {e}")
             return DeployResult(
                 server=server.host,
                 success=False,
@@ -360,9 +358,10 @@ async def wait_workers_ready(
     while time.time() < deadline:
         rows = await Database.fetch(db_queries.WORKER_START_COUNT, server_ids, started_at)
         total = sum(row["workers"] for row in rows) if rows else 0
-        logger.info(f"Workers ready check: {total}/{expected_count}")
         if total >= expected_count:
+            logger.info(f"Воркеры готовы: {total}/{expected_count}")
             return True
         await asyncio.sleep(poll_interval)
 
+    logger.warning(f"Воркеры не готовы в течение таймаута: {total}/{expected_count}")
     return False

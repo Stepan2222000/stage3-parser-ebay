@@ -12,6 +12,9 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
+# Pre-fetch Camoufox binaries and geoip data
+RUN python -m camoufox fetch
+
 # Copy application code
 COPY app ./app
 

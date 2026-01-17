@@ -136,11 +136,9 @@ class ProxyManager:
                 )
 
                 set_task_context(component="proxy")
-                log_event(logger, logging.INFO, "proxy_acquired",
-                          f"Прокси захвачен: {self._current_proxy.host}:{self._current_proxy.port}",
-                          proxy_host=self._current_proxy.host,
-                          proxy_port=self._current_proxy.port,
-                          cf_fail_count=self._current_proxy.cloudflare_fail_count)
+                logger.info(
+                    f"Прокси получен: {self._current_proxy.host}:{self._current_proxy.port}"
+                )
 
                 return self._current_proxy
 
@@ -154,9 +152,7 @@ class ProxyManager:
         await Database.execute(db_queries.PROXY_RELEASE, self._current_proxy.id)
 
         set_task_context(component="proxy")
-        log_event(logger, logging.INFO, "proxy_released",
-                  f"Прокси освобожден: {proxy_host}",
-                  proxy_host=proxy_host)
+        logger.info(f"Прокси освобожден: {proxy_host}")
         self._current_proxy = None
 
     async def _freeze_proxy_internal(self, reason: str = None):
@@ -174,12 +170,7 @@ class ProxyManager:
         )
 
         set_task_context(component="proxy")
-        log_event(logger, logging.WARNING, "proxy_frozen",
-                  f"Прокси заморожен: {proxy_host}",
-                  proxy_host=proxy_host,
-                  reason=reason,
-                  frozen_until=freeze_until.isoformat(),
-                  freeze_hours=config.proxy_freeze_hours)
+        logger.warning(f"Прокси заморожен: {proxy_host} (причина: {reason})")
         self._current_proxy = None
 
     async def release_proxy(self):
