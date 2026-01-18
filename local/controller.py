@@ -26,6 +26,7 @@ DEFAULT_CONTAINER_PATH = Path(__file__).parent.parent / "container"
 ACTIVE_STATUSES = {"pending", "in_progress"}
 FINAL_BLOCKED = {"failed", "photo_blocked", "no_images"}
 FINAL_DELETED = {"item_deleted", "not_found"}
+FINAL_TIMEOUT = {"timeout"}
 
 
 @dataclass
@@ -39,6 +40,7 @@ class EbayPhotoResult:
     error_count: int
     blocked_item_ids: List[str] = field(default_factory=list)
     deleted_item_ids: List[str] = field(default_factory=list)
+    timeout_item_ids: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -117,6 +119,7 @@ class EbayPhotoController:
             completed_ids=collected["completed"],
             blocked_item_ids=collected["blocked"],
             deleted_item_ids=collected["deleted"],
+            timeout_item_ids=collected["timeout"],
         )
 
     async def filter_existing(self, item_ids: List[str]) -> FilterResult:
@@ -177,7 +180,7 @@ class EbayPhotoController:
         if not proxies:
             raise ValueError(f"No valid proxies in {self.proxies_path}")
 
-        await Database.execute("TRUNCATE http_logs, proxies RESTART IDENTITY")
+        unique_proxies = list(dict.fromkeys(proxies))
 
         insert_sql = """
             INSERT INTO proxies (
@@ -194,10 +197,14 @@ class EbayPhotoController:
             SELECT proxy_string, FALSE, NULL, 0, FALSE, NULL, NULL, NULL, NOW()
             FROM UNNEST($1::text[]) AS proxy_string
         """
-        await Database.execute(insert_sql, proxies)
+        async with Database.transaction() as conn:
+            await conn.execute("TRUNCATE http_logs, proxies RESTART IDENTITY")
+            await conn.execute(insert_sql, unique_proxies)
 
-        logger.info(f"Прокси загружены: {len(proxies)} из {self.proxies_path.name}")
-        return len(proxies)
+        logger.info(
+            f"Прокси загружены: {len(unique_proxies)} из {self.proxies_path.name}"
+        )
+        return len(unique_proxies)
 
     async def create_tasks(self, item_ids: List[str]) -> List[str]:
         """@alg: ebay-photo-parser/ebay-controller-create-tasks"""
@@ -277,9 +284,11 @@ class EbayPhotoController:
             else:
                 inactive_seconds = time.time() - last_progress_time
                 if inactive_seconds >= progress_timeout:
+                    timed_out_ids = list(pending)
+                    updated_count = await self._mark_tasks_timeout(timed_out_ids)
                     logger.warning(
                         f"Нет прогресса {inactive_seconds:.0f}с, остановка ожидания "
-                        f"(ожидают={len(pending)})"
+                        f"(ожидают={len(pending)}, timeout_updated={updated_count})"
                     )
                     break
 
@@ -295,7 +304,7 @@ class EbayPhotoController:
     async def collect_results(self, item_ids: List[str], original_order: List[str]) -> Dict[str, List[str]]:
         """@alg: ebay-photo-parser/ebay-controller-collect-results"""
         if not item_ids:
-            return {"completed": [], "blocked": [], "deleted": []}
+            return {"completed": [], "blocked": [], "deleted": [], "timeout": []}
 
         rows = await Database.fetch(db_queries.TASK_STATUS_BATCH, item_ids)
         result_by_item: Dict[str, Optional[str]] = {}
@@ -307,6 +316,13 @@ class EbayPhotoController:
         completed = {item_id for item_id, result in result_by_item.items() if result == "completed"}
         blocked = {item_id for item_id, result in result_by_item.items() if result in FINAL_BLOCKED}
         deleted = {item_id for item_id, result in result_by_item.items() if result in FINAL_DELETED}
+        timeout = {item_id for item_id, result in result_by_item.items() if result in FINAL_TIMEOUT}
+        timeout.update(
+            item_id for item_id, result in result_by_item.items()
+            if result in ACTIVE_STATUSES
+        )
+        missing = set(item_ids) - set(result_by_item)
+        timeout.update(missing)
 
         summary_rows = await Database.fetch(db_queries.TASK_RESULTS_SUMMARY, item_ids)
         if summary_rows:
@@ -317,6 +333,7 @@ class EbayPhotoController:
             "completed": self._preserve_order(original_order, completed),
             "blocked": self._preserve_order(original_order, blocked),
             "deleted": self._preserve_order(original_order, deleted),
+            "timeout": self._preserve_order(original_order, timeout),
         }
 
     def build_result(
@@ -325,15 +342,17 @@ class EbayPhotoController:
         completed_ids: List[str],
         blocked_item_ids: List[str],
         deleted_item_ids: List[str],
+        timeout_item_ids: List[str],
     ) -> EbayPhotoResult:
         """@alg: ebay-photo-parser/ebay-controller-exit-results"""
         success_count = len(set(existing_photo_ids)) + len(set(completed_ids))
-        error_count = len(blocked_item_ids)
+        error_count = len(set(blocked_item_ids)) + len(set(timeout_item_ids))
 
         logger.info(
             f"Итоги: успешно={success_count}, "
             f"ошибки={error_count}, "
             f"заблокировано={len(blocked_item_ids)}, "
+            f"timeout={len(timeout_item_ids)}, "
             f"удалено={len(deleted_item_ids)}"
         )
 
@@ -342,19 +361,27 @@ class EbayPhotoController:
             error_count=error_count,
             blocked_item_ids=blocked_item_ids,
             deleted_item_ids=deleted_item_ids,
+            timeout_item_ids=timeout_item_ids,
         )
 
     async def _workers_running(self, server_ids: List[str], expected_workers: int) -> bool:
-        window_start = datetime.now(timezone.utc) - timedelta(minutes=5)
+        if expected_workers <= 0:
+            return False
+
+        lookback_minutes = max(1, int(getattr(config, "workers_running_lookback_minutes", 60)))
+        window_start = datetime.now(timezone.utc) - timedelta(minutes=lookback_minutes)
         try:
-            rows = await Database.fetch(db_queries.WORKER_START_COUNT, server_ids, window_start)
+            rows = await Database.fetch(db_queries.WORKER_RUNNING_COUNT, server_ids, window_start)
         except Exception as e:
             logger.warning(f"EbayPhotoController: worker check failed: {e}")
             return False
 
         current = sum(row["workers"] for row in rows) if rows else 0
-        logger.info(f"Воркеры обнаружены: {current}/{expected_workers}")
-        return current >= expected_workers and expected_workers > 0
+        logger.info(
+            f"Воркеры обнаружены: {current}/{expected_workers} "
+            f"(lookback={lookback_minutes}m)"
+        )
+        return current >= expected_workers
 
     async def _fetch_active_tasks(self, item_ids: List[str]) -> List[str]:
         if not item_ids:
@@ -365,6 +392,16 @@ class EbayPhotoController:
             if row.get("status") in ACTIVE_STATUSES
         ]
         return active
+
+    async def _mark_tasks_timeout(self, item_ids: List[str]) -> int:
+        if not item_ids:
+            return 0
+        try:
+            result = await Database.execute(db_queries.LISTING_MARK_TIMEOUT, item_ids)
+            return int(result.split()[-1]) if result else 0
+        except Exception as e:
+            logger.error(f"Не удалось пометить задачи timeout: {e}")
+            return 0
 
     @staticmethod
     def _normalize_item_ids(item_ids: List[str]) -> List[str]:

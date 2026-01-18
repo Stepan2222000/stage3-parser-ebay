@@ -62,16 +62,34 @@ class TaskManager:
 
             return task
 
-    async def complete_listing_task(self, task_id: int, result: str = None):
+    async def complete_listing_task(
+        self,
+        task_id: int,
+        result: str = None,
+        conn=None,
+        finalize: bool = True,
+    ):
         """
         Отметить задачу объявления как завершённую.
 
         Args:
             task_id: ID задачи
             result: Результат обработки ('completed', 'no_images', 'not_found', 'item_deleted', 'failed')
+            conn: Опционально активное соединение (для транзакции)
+            finalize: Сбрасывать ли текущую задачу локально
         """
-        await Database.execute(db_queries.LISTING_COMPLETE, task_id, result)
+        if conn is not None:
+            await conn.execute(db_queries.LISTING_COMPLETE, task_id, result)
+        else:
+            await Database.execute(db_queries.LISTING_COMPLETE, task_id, result)
 
+        if finalize:
+            self.finalize_listing_task(task_id, result)
+
+    def finalize_listing_task(self, task_id: int, result: str = None):
+        """
+        Локально завершить задачу после успешного коммита (без запроса в БД).
+        """
         self._current_task = None
         logger.info(f"Задача завершена: {task_id} (результат: {result})")
 

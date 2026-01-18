@@ -67,6 +67,13 @@ class CloudflareHandler:
         '.gh-logo',
     ]
 
+    # Признаки страницы без результатов (используем для not_found)
+    NOT_FOUND_TEXT_PATTERNS = [
+        "no exact matches found",
+        "save this search to receive email alerts and notifications when new items are available",
+        "0 results",
+    ]
+
     ITEM_DELETED_TITLE_PATTERNS = [
         "this listing was ended",
         "this listing has ended",
@@ -132,19 +139,12 @@ class CloudflareHandler:
 
     async def is_error_page(self, page: Page) -> bool:
         """
-        Проверить, является ли страница ошибкой (404, etc).
+        Проверить, является ли страница "не найдено" (0 результатов).
         """
         try:
-            title = await page.title()
-            title_lower = title.lower()
-
-            # 404 или недоступно
-            if any(x in title_lower for x in ['not found', '404', 'error', 'unavailable']):
-                return True
-
-            # Проверка URL на ошибку
-            url = page.url.lower()
-            if '/error' in url or '/404' in url:
+            body_text = await page.inner_text("body")
+            body_lower = " ".join(body_text.lower().split())
+            if any(pattern in body_lower for pattern in self.NOT_FOUND_TEXT_PATTERNS):
                 return True
 
             return False
@@ -350,9 +350,9 @@ class CloudflareHandler:
             success, cf_time = await self.wait_for_challenge(page, proxy_manager)
             return "cloudflare", cf_time
 
-        # 2. Проверка на ошибку (404)
+        # 2. Проверка на страницу без результатов
         if await self.is_error_page(page):
-            logger.debug(f"[{self.worker_id}] Страница ошибки (404?) за {elapsed:.1f} сек")
+            logger.debug(f"[{self.worker_id}] Страница без результатов за {elapsed:.1f} сек")
             return True, 0.0
 
         # 3. Проверка на контент eBay

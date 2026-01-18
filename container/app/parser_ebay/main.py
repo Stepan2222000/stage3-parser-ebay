@@ -203,7 +203,21 @@ class Application:
                         if not proxy:
                             await asyncio.sleep(5)
                             continue
-                        await browser_manager.create(proxy)
+                        try:
+                            await browser_manager.create(proxy)
+                        except Exception as e:
+                            logger.warning(
+                                f"[{worker_id}] Не удалось создать браузер, освобождаем прокси и повторяем: {e}"
+                            )
+                            try:
+                                await browser_manager.close()
+                            except Exception as close_err:
+                                logger.warning(
+                                    f"[{worker_id}] Ошибка закрытия браузера после неудачного create(): {close_err}"
+                                )
+                            await proxy_manager.release_proxy()
+                            await asyncio.sleep(1)
+                            continue
 
                     task_type, task = await task_manager.get_next_task()
                     if not task:
@@ -212,8 +226,11 @@ class Application:
 
                     if task_type == "listing":
                         await self._process_listing(
-                            task, browser_manager, task_manager,
-                            proxy_manager, cf_handler
+                            task,
+                            browser_manager,
+                            task_manager,
+                            proxy_manager,
+                            cf_handler,
                         )
 
                 except asyncio.CancelledError:
@@ -241,6 +258,23 @@ class Application:
                         "target closed",
                         "session closed",
                     ]
+                    proxy_error_types = {
+                        "clientproxyconnectionerror",
+                        "clienthttpproxyerror",
+                        "proxyconnectionerror",
+                        "proxyerror",
+                    }
+                    proxy_error_patterns = [
+                        "err_proxy_connection_failed",
+                        "err_tunnel_connection_failed",
+                        "proxy authentication",
+                        "proxy auth",
+                        "proxyconnect",
+                        "tunnel connection failed",
+                        "407 proxy authentication required",
+                        "proxy authentication required",
+                        "proxy authentication failed",
+                    ]
 
                     await task_manager.return_current_task()
 
@@ -250,10 +284,20 @@ class Application:
                         )
                         await browser_manager.close()
                         await proxy_manager.release_proxy()
-                    else:
-                        logger.error(f"[{worker_id}] Ошибка в цикле: {e}")
+                    elif (
+                        type(e).__name__.lower() in proxy_error_types
+                        or any(err in error_msg for err in proxy_error_patterns)
+                        or re.search(r"\b407\b", error_msg)
+                    ):
+                        logger.warning(
+                            f"[{worker_id}] Прокси-связанная ошибка, замораживаем прокси: {e}"
+                        )
                         await proxy_manager.freeze_proxy(str(e))
                         await browser_manager.close()
+                    else:
+                        logger.error(f"[{worker_id}] Ошибка в цикле: {e}")
+                        await browser_manager.close()
+                        await proxy_manager.release_proxy()
 
         finally:
             self.active_workers_count -= 1
@@ -354,7 +398,7 @@ class Application:
         logger.info(f"Скачано изображений: {len(downloaded)}/{len(urls)}")
         return downloaded
 
-    async def _save_photos(self, item_id: str, photos: List[dict]) -> bool:
+    async def _save_photos(self, item_id: str, photos: List[dict], conn=None) -> bool:
         """
         Сохранить фото в БД одним batch INSERT.
         """
@@ -368,18 +412,30 @@ class Application:
         photo_data = [p["data"] for p in photos]
 
         try:
-            await Database.execute(
-                db_queries.PHOTO_INSERT_BATCH,
-                item_ids,
-                photo_numbers,
-                original_urls,
-                file_sizes,
-                photo_data,
-            )
+            if conn is not None:
+                await conn.execute(
+                    db_queries.PHOTO_INSERT_BATCH,
+                    item_ids,
+                    photo_numbers,
+                    original_urls,
+                    file_sizes,
+                    photo_data,
+                )
+            else:
+                await Database.execute(
+                    db_queries.PHOTO_INSERT_BATCH,
+                    item_ids,
+                    photo_numbers,
+                    original_urls,
+                    file_sizes,
+                    photo_data,
+                )
             logger.info(f"Фото сохранены в БД: {len(photos)}")
             return True
         except Exception as e:
             logger.error(f"Ошибка сохранения фото в БД: {e}")
+            if conn is not None:
+                raise
             return False
 
     async def _process_listing(
@@ -452,12 +508,21 @@ class Application:
                 return
 
             logger.info(f"Сохранение фото: {item_id} ({len(photos)} фото)")
-            if not await self._save_photos(item_id, photos):
+            result = "completed"
+            try:
+                async with Database.transaction() as conn:
+                    saved = await self._save_photos(item_id, photos, conn=conn)
+                    if not saved:
+                        raise RuntimeError("Фото не сохранены")
+                    await task_manager.complete_listing_task(
+                        task["id"], result=result, conn=conn, finalize=False
+                    )
+            except Exception as e:
+                logger.error(f"Ошибка сохранения фото/завершения задачи: {item_id}, {e}")
                 await task_manager.return_current_task()
                 return
 
-            result = "completed"
-            await task_manager.complete_listing_task(task["id"], result=result)
+            task_manager.finalize_listing_task(task["id"], result=result)
             logger.info(f"Завершено: {item_id} ({len(photos)} фото сохранено)")
         finally:
             clear_task_context()

@@ -9,7 +9,6 @@ from dotenv import load_dotenv
 
 # Загружаем .env файл
 load_dotenv()
-from typing import Tuple
 
 
 @dataclass
@@ -18,6 +17,7 @@ class Config:
 
     # === Воркеры ===
     workers_count: int = 15
+    workers_running_lookback_minutes: int = 10080  # 7 days
 
     # === База данных ===
     # ОПТИМИЗАЦИЯ: PgBouncer (порт 6432) + увеличен пул для 2+ серверов × 15 воркеров
@@ -36,9 +36,6 @@ class Config:
     poll_interval: int = 5
     progress_timeout: int = 600
 
-    # === Задержки (мин, макс секунд) ===
-    delay_between_requests: Tuple[int, int] = (0, 0)
-
     # === Идентификация ===
     server_id: str = "server-1"
     batch_id: str = ""  # ID батча (автогенерируется если не передан)
@@ -53,7 +50,6 @@ class Config:
     max_delay: float = 10.0
     multiplier: float = 2.0
     photo_limit: int = 12
-    photo_ttl: int = 30  # days
 
     # === Браузер ===
     headless_mode: str = "virtual"  # "virtual" (боевой) | "false" (дебаг) | "true" (обычный headless)
@@ -65,17 +61,9 @@ class Config:
     def from_env(cls) -> "Config":
         """Загрузка конфигурации из переменных окружения."""
 
-        # Парсинг задержек из строки "1,3" в tuple (1, 3)
-        def parse_delay(env_var: str, default: Tuple[int, int]) -> Tuple[int, int]:
-            val = os.getenv(env_var)
-            if val:
-                parts = val.split(",")
-                if len(parts) == 2:
-                    return (int(parts[0]), int(parts[1]))
-            return default
-
         return cls(
             workers_count=int(os.getenv("WORKERS_COUNT", "15")),
+            workers_running_lookback_minutes=int(os.getenv("WORKERS_RUNNING_LOOKBACK_MINUTES", "10080")),
             database_url=os.getenv(
                 "DATABASE_URL",
                 "postgresql://admin:Password123@81.30.105.134:6432/ebay_the_newestt"
@@ -89,7 +77,6 @@ class Config:
             page_timeout=int(os.getenv("PAGE_TIMEOUT", "60")),
             poll_interval=int(os.getenv("POLL_INTERVAL", "5")),
             progress_timeout=int(os.getenv("PROGRESS_TIMEOUT", "600")),
-            delay_between_requests=parse_delay("DELAY_BETWEEN_REQUESTS", (0, 0)),
             server_id=os.getenv("SERVER_ID", "server-1"),
             # BATCH_ID: используем из окружения или генерируем новый
             batch_id=os.getenv("BATCH_ID") or f"batch_{datetime.now().strftime('%Y%m%d_%H%M%S')}",
@@ -100,7 +87,6 @@ class Config:
             max_delay=float(os.getenv("MAX_DELAY", "10")),
             multiplier=float(os.getenv("MULTIPLIER", "2")),
             photo_limit=int(os.getenv("PHOTO_LIMIT", "12")),
-            photo_ttl=int(os.getenv("PHOTO_TTL", "30")),
             headless_mode=os.getenv("HEADLESS_MODE", "virtual"),
             browser_humanize=os.getenv("BROWSER_HUMANIZE", "true").lower() == "true",
             browser_geoip=os.getenv("BROWSER_GEOIP", "true").lower() == "true",

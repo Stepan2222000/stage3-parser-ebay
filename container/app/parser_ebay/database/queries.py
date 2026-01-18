@@ -142,6 +142,16 @@ WHERE status = 'in_progress'
   AND updated_at < NOW() - INTERVAL '5 minutes'
 """
 
+LISTING_MARK_TIMEOUT = """
+UPDATE listing_tasks
+SET status = 'timeout',
+    result = 'timeout',
+    worker_id = NULL,
+    updated_at = NOW()
+WHERE item_id = ANY($1::text[])
+  AND status IN ('pending', 'in_progress')
+"""
+
 LISTING_PENDING_COUNT = """
 SELECT COUNT(*)
 FROM listing_tasks
@@ -215,6 +225,29 @@ FROM action_logs
 WHERE server_id = ANY($1::text[])
   AND created_at >= $2
   AND message ILIKE '%Воркер запущен%'
+GROUP BY server_id
+"""
+
+WORKER_RUNNING_COUNT = """
+WITH states AS (
+    SELECT
+        server_id,
+        worker_id,
+        MAX(CASE WHEN message ILIKE '%Воркер запущен%' THEN created_at END) AS started_at,
+        MAX(CASE WHEN message ILIKE '%Воркер остановлен%' THEN created_at END) AS stopped_at
+    FROM action_logs
+    WHERE server_id = ANY($1::text[])
+      AND created_at >= $2
+      AND (
+        message ILIKE '%Воркер запущен%'
+        OR message ILIKE '%Воркер остановлен%'
+      )
+    GROUP BY server_id, worker_id
+)
+SELECT server_id, COUNT(*) AS workers
+FROM states
+WHERE started_at IS NOT NULL
+  AND (stopped_at IS NULL OR started_at > stopped_at)
 GROUP BY server_id
 """
 
